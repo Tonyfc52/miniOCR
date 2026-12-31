@@ -235,13 +235,32 @@ def load_image_file(path: str) -> Optional[QImage]:
 
 
 def qimage_to_numpy(qimg: QImage) -> np.ndarray:
-    """直接將 QImage 轉為 NumPy RGB 陣列（不經 PNG 編解碼，省時省記憶體）"""
+    """直接將 QImage 轉為 NumPy BGR 陣列（符合 OpenCV / RapidOCR 色彩空間，不經 PNG 編解碼）"""
     qimg = limit_qimage(qimg).convertToFormat(QImage.Format.Format_RGB888)
     w, h, bpl = qimg.width(), qimg.height(), qimg.bytesPerLine()
     ptr = qimg.constBits()
     ptr.setsize(h * bpl)
     arr = np.frombuffer(ptr, dtype=np.uint8).reshape(h, bpl)[:, : w * 3]
-    return arr.reshape(h, w, 3).copy()
+    return np.ascontiguousarray(arr.reshape(h, w, 3)[:, :, ::-1])
+
+
+def merge_ocr_lines(lines: List[str]) -> str:
+    """將多行辨識結果合併為單一段落（僅在 ASCII 英數字銜接時補空格，並忽略空行）"""
+    merged = ""
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        if not merged:
+            merged = line
+        elif (
+            merged[-1].isascii() and merged[-1].isalnum()
+            and line[0].isascii() and line[0].isalnum()
+        ):
+            merged += " " + line
+        else:
+            merged += line
+    return merged
 
 
 class MainWindow(QMainWindow):
@@ -423,7 +442,7 @@ class MainWindow(QMainWindow):
         right_tools.setSpacing(8)
 
         self.btn_copy = QPushButton("📋 一鍵複製")
-        self.btn_copy.setToolTip("複製右側所有文字至剪貼簿 (Cmd+Shift+C)")
+        self.btn_copy.setToolTip(f"複製右側所有文字至剪貼簿 ({mod_key}+Shift+C)")
         self.btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_copy.setStyleSheet("""
             QPushButton {
@@ -596,7 +615,7 @@ class MainWindow(QMainWindow):
             self,
             "選取要辨識的圖片",
             "",
-            "圖片檔案 (*.png *.jpg *.jpeg *.bmp *.webp *.tiff);;所有檔案 (*.*)"
+            "圖片檔案 (*.png *.jpg *.jpeg *.bmp *.webp *.tiff *.tif *.gif);;所有檔案 (*.*)"
         )
         if file_path:
             img = load_image_file(file_path)
@@ -686,23 +705,14 @@ class MainWindow(QMainWindow):
         raw_lines = [item[0] for item in self.raw_ocr_items]
 
         if self.chk_merge_lines.isChecked():
-            # 合併為段落（處理中英文空白間隔）
-            merged = ""
-            for i, line in enumerate(raw_lines):
-                if not merged:
-                    merged = line
-                else:
-                    # 若上一行結尾是英數字且此行開頭是英數字，補空格
-                    if merged[-1].isalnum() and line[0].isalnum():
-                        merged += " " + line
-                    else:
-                        merged += line
-            self.text_edit.setPlainText(merged)
+            self.text_edit.setPlainText(merge_ocr_lines(raw_lines))
         else:
             self.text_edit.setPlainText("\n".join(raw_lines))
 
     def action_start_ocr(self):
         """觸發 OCR 辨識"""
+        if self.worker is not None and self.worker.isRunning():
+            return
         if self.current_image is None or self.current_image.isNull():
             QMessageBox.information(self, "提示", "請先上傳圖片或從剪貼簿貼上圖片再進行辨識。")
             return
@@ -727,6 +737,8 @@ class MainWindow(QMainWindow):
 
     def action_stop_ocr(self):
         """手動安全中斷辨識（終止子行程，絕不破壞主程式或造成閃退）"""
+        if not (self.worker is not None and self.worker.isRunning()):
+            return
         self.btn_stop.setEnabled(False)
         self.status_bar.showMessage("正在中斷辨識作業...")
         # 透過 OCRProcess 中斷獨立子行程，安全無副作用
